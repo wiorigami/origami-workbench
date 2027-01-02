@@ -141,8 +141,21 @@ jobs:
           ARCH="${{ inputs.arch }}"
           BASE="折纸工坊迁移版-${VERSION}-macOS-${ARCH}"
           ditto -c -k --keepParent "折纸工坊迁移版.app" "${BASE}.zip"
-          hdiutil create -volname "折纸工坊迁移版" -srcfolder "折纸工坊迁移版.app" -ov -format UDZO "${BASE}.dmg" >/dev/null
-          ls -lh "${BASE}.zip" "${BASE}.dmg"
+
+          # GitHub macOS runner 上 hdiutil 偶发 "Resource busy"：sync + 重试 5 次，仍失败则只传 zip
+          sync
+          dmg_ok=0
+          for i in 1 2 3 4 5; do
+            if hdiutil create -volname "折纸工坊迁移版" -srcfolder "折纸工坊迁移版.app" -ov -format UDZO "${BASE}.dmg" >/dev/null; then dmg_ok=1; break; fi
+            echo "hdiutil create failed (attempt $i) — retrying…"
+            sleep $((i * 5))
+          done
+          if [ "$dmg_ok" != 1 ]; then
+            echo "::warning::hdiutil create 连续失败，只上传 zip"
+            rm -f "${BASE}.dmg"
+          fi
+          ls -lh "${BASE}.zip"
+          [ "$dmg_ok" = 1 ] && ls -lh "${BASE}.dmg" || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
