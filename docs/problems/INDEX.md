@@ -436,3 +436,4 @@
 
 - [作者录制的折痕分段、计算中止与练习控制条](ISSUE-20261209-06-author-recording.md)
 
+- [ISSUE-20270102-01 macOS GitHub Actions 打包失败链](ISSUE-20270102-01-macos-action-packaging.md)
