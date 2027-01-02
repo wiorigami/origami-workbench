@@ -26,6 +26,9 @@ jobs:
     name: macOS ${{ inputs.arch }}
     runs-on: ${{ inputs.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 120
+    env:
+      # macOS runner 只有 7GB RAM，tsc --noEmit 的默认 2GB heap 会 OOM
+      NODE_OPTIONS: --max-old-space-size=4096
 
     steps:
       - name: Checkout
