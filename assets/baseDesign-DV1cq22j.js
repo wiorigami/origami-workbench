@@ -1,0 +1,1 @@
+import{mt as e}from"./App-DKG28rKh.js";export{e as validateBaseDesign};
