@@ -1,0 +1,164 @@
+name: macOS 应用打包
+
+# 手动触发：Actions → "macOS 应用打包" → Run workflow
+# 产出：折纸工坊迁移版-<version>-macOS-<arch>.zip 与 .dmg（Artifacts，保留 30 天）
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: '目标架构（arm64 = Apple Silicon，x86_64 = Intel）'
+        required: true
+        default: arm64
+        type: choice
+        options:
+          - arm64
+          - x86_64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-app-${{ github.ref_name }}-${{ inputs.arch }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: macOS ${{ inputs.arch }}
+    runs-on: ${{ inputs.arch == 'x86_64' && 'macos-15-intel' || 'macos-latest' }}
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      # 三处 macOS 构建适配（只在本 workflow 的构建过程里打补丁，不改提交内容）：
+      #   1. tauri-codegen 在 macOS 需要 PNG 图标（仓库只有 Windows .ico）
+      #   2. macOS SDK 的 key_t(int32) 与 reference-finder C++ 的 key_t 重名
+      #   3. zhezhi-tess 是 Windows-only 引擎，macOS 上允许缺失（镶嵌设计不可用）
+      - name: macOS build accommodations
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/icons
+          cp public/favicon.png src-tauri/icons/icon.png
+
+          grep -rl '\bkey_t\b' vendor/precrease/ori-studio/third_party/reference-finder/src/core | xargs perl -pi -e 's/\bkey_t\b/rfkey_t/g'
+
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('src-tauri/src/desktop.rs')
+          source = path.read_text()
+          old = 'if !config.dist_dir.join("index.html").is_file() || !config.engine_executable.is_file() {'
+          new = 'if !config.dist_dir.join("index.html").is_file() || (cfg!(windows) && !config.engine_executable.is_file()) {'
+          if old not in source:
+              raise SystemExit('desktop.rs startup check not found — upstream changed; update the workflow')
+          path.write_text(source.replace(old, new, 1))
+          PY
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build Tauri release binary
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Assemble .app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          CANDIDATE=$(node -p "require('./desktop-tauri/release.json').candidate")
+          APP="折纸工坊迁移版.app"
+          rm -rf "$APP"
+          mkdir -p "$APP/Contents/MacOS/resources" "$APP/Contents/Resources"
+
+          cp src-tauri/target/release/zhezhi-workbench-tauri "$APP/Contents/MacOS/"
+          ditto dist "$APP/Contents/MacOS/resources/dist"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/MacOS/resources/"
+
+          cat > "$APP/Contents/MacOS/resources/runtime-layout.json" <<JSON
+          {"product":"Zhezhi Workbench Tauri","version":"$VERSION","candidate":"$CANDIDATE","engine":"engine/zhezhi-tess.exe","frontend":"dist","webview":"system-webview2"}
+          JSON
+
+          ICONSET="$(mktemp -d)/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          for s in 16 32 128 256 512; do
+            sips -z $s $s public/favicon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+            sips -z $((s*2)) $((s*2)) public/favicon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleName</key><string>折纸工坊迁移版</string>
+          <key>CFBundleDisplayName</key><string>折纸工坊迁移版</string>
+          <key>CFBundleIdentifier</key><string>dev.zhezhi.workbench.tauri</string>
+          <key>CFBundleVersion</key><string>$VERSION</string>
+          <key>CFBundleShortVersionString</key><string>$VERSION</string>
+          <key>CFBundleExecutable</key><string>zhezhi-workbench-tauri</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleIconFile</key><string>AppIcon</string>
+          <key>NSHighResolutionCapable</key><true/>
+          <key>LSMinimumSystemVersion</key><string>12.0</string>
+          <key>NSPrincipalClass</key><string>NSApplication</string>
+          </dict></plist>
+          PLIST
+
+          codesign --force --deep --sign - "$APP"
+
+      - name: Package zip and dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          ARCH="${{ inputs.arch }}"
+          BASE="折纸工坊迁移版-${VERSION}-macOS-${ARCH}"
+          ditto -c -k --keepParent "折纸工坊迁移版.app" "${BASE}.zip"
+          hdiutil create -volname "折纸工坊迁移版" -srcfolder "折纸工坊迁移版.app" -ov -format UDZO "${BASE}.dmg" >/dev/null
+          ls -lh "${BASE}.zip" "${BASE}.dmg"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-${{ inputs.arch }}
+          path: |
+            折纸工坊迁移版-*.zip
+            折纸工坊迁移版-*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "## macOS 应用打包完成（${{ inputs.arch }}）"
+            echo
+            echo "- 产物：\`折纸工坊迁移版-*-macOS-${{ inputs.arch }}.zip\` / \`.dmg\`（下方 Artifacts 下载）"
+            echo "- 首次打开：右键 app → 打开（或终端 \`xattr -dr com.apple.quarantine 折纸工坊迁移版.app\`）"
+            echo "- 应用是 ad-hoc 签名，未做 Apple 公证；数据保存在 app 包内 \`Contents/MacOS/user-data\`"
+            echo "- 镶嵌设计（zhezhi-tess）是 Windows-only 引擎，macOS 版不可用"
+          } >> "$GITHUB_STEP_SUMMARY"
